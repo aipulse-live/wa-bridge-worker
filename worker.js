@@ -23,7 +23,7 @@ const {
   fetchLatestBaileysVersion,
   Browsers,
 } = require('@whiskeysockets/baileys');
-const { useRedisAuthState } = require('./auth-redis');
+const { useRedisAuthState, useIoredisAuthState } = require('./auth-redis');
 
 /* ------------------------------------------------------------------ env */
 
@@ -254,7 +254,13 @@ async function startSocket() {
     authState = redis.state;
     saveCreds = redis.saveCreds;
     authBackend = 'redis';
-    log.info('auth state: Upstash Redis');
+    log.info('auth state: Upstash Redis (REST)');
+  } else if (process.env.REDIS_URL) {
+    const redis = await useIoredisAuthState(process.env.AUTH_PREFIX || 'wa-bridge:', process.env.REDIS_URL);
+    authState = redis.state;
+    saveCreds = redis.saveCreds;
+    authBackend = 'redis';
+    log.info('auth state: Redis (REDIS_URL)');
   } else {
     const file = await useMultiFileAuthState(cfg.authDir);
     authState = file.state;

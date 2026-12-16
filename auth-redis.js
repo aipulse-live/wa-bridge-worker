@@ -75,3 +75,53 @@ async function useRedisAuthState(prefix, url, token) {
 }
 
 module.exports = { useRedisAuthState };
+
+/* ---------------------------------------------------------------- ioredis */
+
+function useIoredisAuthState(prefix, url) {
+  const Redis = require('ioredis');
+  const client = new Redis(url, { maxRetriesPerRequest: 3, lazyConnect: false });
+  const k = (x) => prefix + x;
+
+  async function get(key) {
+    const raw = await client.get(k(key));
+    if (raw == null) return null;
+    return JSON.parse(raw, BufferJSON.reviver);
+  }
+  async function set(key, value) {
+    await client.set(k(key), JSON.stringify(value, BufferJSON.replacer));
+  }
+  async function del(key) {
+    await client.del(k(key));
+  }
+
+  const credsPromise = (async () => (await get('creds')) || initAuthCreds())();
+
+  return credsPromise.then((creds) => ({
+    state: {
+      creds,
+      keys: {
+        get: async (type, ids) => {
+          const out = {};
+          for (const id of ids) {
+            const v = await get(`keys:${type}:${id}`);
+            if (v != null) out[id] = v;
+          }
+          return out;
+        },
+        set: async (data) => {
+          for (const type of Object.keys(data)) {
+            for (const id of Object.keys(data[type] || {})) {
+              const v = data[type][id];
+              if (v == null) await del(`keys:${type}:${id}`);
+              else await set(`keys:${type}:${id}`, v);
+            }
+          }
+        },
+      },
+    },
+    saveCreds: () => set('creds', creds),
+  }));
+}
+
+module.exports = { useRedisAuthState, useIoredisAuthState };
