@@ -227,6 +227,7 @@ let pairingCode = '';
 let authBackend = 'file';
 let stopping = false;
 let lastError = '';
+let lastConnectedAt = 0;
 let lastQr = '';
 let lastQrAt = 0;
 let loggingOut = false;
@@ -445,6 +446,7 @@ async function startSocket() {
 
     if (connection === 'open') {
       sessionState = 'connected';
+      lastConnectedAt = Date.now();
       lastError = '';
       lastQr = '';
       lastQrAt = 0;
@@ -737,6 +739,26 @@ async function logout() {
   setTimeout(() => {
     startSocket().catch((e) => log.error({ err: String((e && e.message) || e) }, 'restart after logout failed'));
   }, 1500);
+}
+
+/* Watchdog: if the socket is stuck (not connected, not pairing) for too long,
+   exit on purpose so the host restarts the container instead of idling dead. */
+const watchdogMinutes = Math.max(0, parseInt(process.env.WATCHDOG_MINUTES || '5', 10) || 5);
+if (!cfg.noWa && watchdogMinutes > 0) {
+  const bootAt = Date.now();
+  setInterval(() => {
+    if (loggingOut) return;
+    if (sessionState === 'connected' || sessionState === 'pairing' || sessionState === 'logged_out') return;
+    const since = Math.max(bootAt, lastConnectedAt || 0);
+    const stuckMinutes = (Date.now() - since) / 60000;
+    if (stuckMinutes >= watchdogMinutes) {
+      log.error({ state: sessionState, stuckMinutes: Math.round(stuckMinutes) }, 'watchdog: socket stuck, exiting for a restart');
+      try {
+        if (sock && sock.end) sock.end(undefined);
+      } catch (e) {}
+      setTimeout(() => process.exit(1), 500);
+    }
+  }, 60000);
 }
 
 function getQr() {
