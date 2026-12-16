@@ -21,6 +21,7 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  downloadMediaMessage,
   Browsers,
 } = require('@whiskeysockets/baileys');
 const { useRedisAuthState, useIoredisAuthState } = require('./auth-redis');
@@ -56,6 +57,8 @@ const cfg = {
   tz: process.env.TZ_NAME || 'Africa/Cairo',
   logLevel: process.env.LOG_LEVEL || 'info',
   noWa: process.env.WA_DISABLED === '1' || process.argv.includes('--no-wa'),
+  uploadMedia: process.env.UPLOAD_MEDIA !== '0',
+  mediaMaxBytes: Math.max(0, parseInt(process.env.MEDIA_MAX_BYTES || '3145728', 10) || 3145728),
   pairOnly: process.argv.includes('--pair'),
 };
 
@@ -328,6 +331,18 @@ function describeMessage(m) {
   };
 }
 
+function extForMime(mime) {
+  const m = String(mime || '').toLowerCase();
+  if (m.includes('ogg')) return '.ogg';
+  if (m.includes('mpeg') || m.includes('mp3')) return '.mp3';
+  if (m.includes('mp4')) return '.mp4';
+  if (m.includes('jpeg')) return '.jpg';
+  if (m.includes('png')) return '.png';
+  if (m.includes('webp')) return '.webp';
+  if (m.includes('pdf')) return '.pdf';
+  return '';
+}
+
 function fmtCode(code) {
   const s = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   return s.length === 8 ? s.slice(0, 4) + '-' + s.slice(4) : s;
@@ -490,6 +505,31 @@ async function startSocket() {
           at: fmtLocal(m.messageTimestamp),
           id: m.key.id || '',
         };
+        if (info.hasMedia && cfg.uploadMedia) {
+          try {
+            const buf = await downloadMediaMessage(
+              m,
+              'buffer',
+              {},
+              { logger: log, reuploadRequest: sock && sock.updateMediaMessage },
+            );
+            if (buf && buf.length) {
+              if (buf.length > cfg.mediaMaxBytes) {
+                row.media_skipped = 'too large (' + buf.length + ' bytes)';
+                log.warn({ from, bytes: buf.length }, 'inbound media too large, skipped');
+              } else {
+                row.media_base64 = buf.toString('base64');
+                row.media_mime = info.mime || 'application/octet-stream';
+                row.media_name = info.fileName || ('wa-' + (m.key.id || Date.now()) + extForMime(info.mime));
+                row.media_bytes = buf.length;
+                log.info({ from, kind: info.kind, bytes: buf.length, mime: row.media_mime }, 'inbound media attached');
+              }
+            }
+          } catch (e) {
+            row.media_error = String((e && e.message) || e);
+            log.warn({ from, err: row.media_error }, 'inbound media download failed');
+          }
+        }
         if (info.mime) row.mime = info.mime;
         if (info.seconds) row.seconds = info.seconds;
         if (info.fileName) row.file_name = info.fileName;
@@ -506,7 +546,24 @@ async function startSocket() {
       const res = await post('inbound', { messages: out });
       log.info({ count: out.length, res }, 'inbound forwarded');
     } catch (e) {
-      log.error({ err: String(e.message || e) }, 'inbound failed');
+      const hasMedia = out.some((r) => r.media_base64);
+      if (hasMedia) {
+        // the bridge may reject the larger payload; retry once without the bytes
+        const lean = out.map((r) => {
+          const c = Object.assign({}, r);
+          delete c.media_base64;
+          return c;
+        });
+        log.warn({ err: String(e.message || e) }, 'inbound with media failed, retrying without bytes');
+        try {
+          const res2 = await post('inbound', { messages: lean });
+          log.info({ count: lean.length, res: res2, media_dropped: true }, 'inbound forwarded');
+        } catch (e2) {
+          log.error({ err: String(e2.message || e2) }, 'inbound failed');
+        }
+      } else {
+        log.error({ err: String(e.message || e) }, 'inbound failed');
+      }
     }
   });
 
