@@ -643,6 +643,44 @@ main().catch((e) => {
 
 /* ------------------------------------------------------- http control api */
 
+/* ------------------------------------------------------------- sending */
+
+async function sendText(to, text) {
+  const digits = String(to || '').replace(/[^0-9]/g, '');
+  if (digits.length < 8 || digits.length > 15) {
+    const err = new Error('invalid_number');
+    err.code = 'invalid_number';
+    throw err;
+  }
+  if (!text || !String(text).trim()) {
+    const err = new Error('empty_text');
+    err.code = 'empty_text';
+    throw err;
+  }
+  if (cfg.noWa) {
+    const err = new Error('wa_disabled');
+    err.code = 'wa_disabled';
+    throw err;
+  }
+  if (!sock || sessionState !== 'connected') {
+    const err = new Error('not_connected');
+    err.code = 'not_connected';
+    throw err;
+  }
+  const jid = digits + '@s.whatsapp.net';
+  try {
+    const sent = await sock.sendMessage(jid, { text: String(text) });
+    const id = (sent && sent.key && sent.key.id) || '';
+    log.info({ to: digits, chars: String(text).length, id }, 'outbound message sent');
+    return { messageId: id, to: digits, at: new Date().toISOString() };
+  } catch (e) {
+    log.warn({ to: digits, err: String((e && e.message) || e) }, 'outbound message failed');
+    const err = new Error('send_failed: ' + String((e && e.message) || e));
+    err.code = 'send_failed';
+    throw err;
+  }
+}
+
 /* --------------------------------------------------------- qr + logout */
 
 async function getQrDataUrl() {
@@ -712,5 +750,6 @@ module.exports = {
   getQr,
   getQrDataUrl,
   logout,
+  sendText,
   authBackend: () => authBackend,
 };
