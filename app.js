@@ -18,6 +18,38 @@ const PORT = process.env.PORT || 3000;
 const PAIR_TOKEN = process.env.PAIR_TOKEN || '';
 const startedAt = new Date();
 
+const sendStats = {
+  total: 0,
+  ok: 0,
+  failed: 0,
+  lastAt: null,
+  lastTo: null,
+  lastError: null,
+  since: new Date().toISOString(),
+};
+
+const reqStats = { total: 0, lastAt: null, lastPath: null, lastStatus: null };
+
+function noteRequest(req, status) {
+  try {
+    reqStats.total += 1;
+    reqStats.lastAt = new Date().toISOString();
+    reqStats.lastPath = String(req.url || '').split('?')[0];
+    reqStats.lastStatus = status;
+    console.log(
+      JSON.stringify({
+        msg: 'http',
+        at: new Date().toISOString(),
+        method: req.method,
+        path: String(req.url || '').split('?')[0],
+        status,
+        ip: (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress,
+        ua: String(req.headers['user-agent'] || '').slice(0, 90),
+      }),
+    );
+  } catch (e) {}
+}
+
 const ALLOWED_ORIGINS = (process.env.CORS_ORIGINS
   || 'https://www.egyptgoogle.com,https://egyptgoogle.com')
   .split(',')
@@ -37,6 +69,7 @@ function corsHeaders(req) {
 }
 
 function json(req, res, code, body) {
+  noteRequest(req, code);
   const headers = Object.assign(
     {
       'Content-Type': 'application/json; charset=utf-8',
@@ -88,6 +121,8 @@ const server = http.createServer(async (req, res) => {
       lastError: worker.getLastError() || null,
       auth: worker.authBackend(),
       pairingCode: worker.getPairingCode() || null,
+      sends: sendStats,
+      requests: reqStats,
       pid: process.pid,
       startedAt: startedAt.toISOString(),
       uptimeSeconds: Math.round(process.uptime()),
@@ -175,12 +210,19 @@ const server = http.createServer(async (req, res) => {
     if (String(text).length > 4096) {
       return json(req, res, 413, { ok: false, error: 'text_too_long', maxChars: 4096 });
     }
+    sendStats.total += 1;
+    sendStats.lastTo = String(to);
+    sendStats.lastAt = new Date().toISOString();
     try {
       const out = await worker.sendText(to, text);
+      sendStats.ok += 1;
+      sendStats.lastError = null;
       return json(req, res, 200, { ok: true, messageId: out.messageId, to: out.to, at: out.at });
     } catch (e) {
       const code = (e && e.code) || 'send_failed';
       const status = code === 'not_connected' || code === 'wa_disabled' ? 503 : code === 'send_failed' ? 502 : 400;
+      sendStats.failed += 1;
+      sendStats.lastError = code + ': ' + String((e && e.message) || e);
       return json(req, res, status, { ok: false, error: code, detail: String((e && e.message) || e) });
     }
   }
