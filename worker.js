@@ -538,6 +538,8 @@ async function startSocket() {
             log.warn({ from, err: row.media_error }, 'inbound media download failed');
           }
         }
+        row.jid = jid;
+        if (jid.endsWith('@lid')) row.is_lid = true;
         if (info.mime) row.mime = info.mime;
         if (info.seconds) row.seconds = info.seconds;
         if (info.fileName) row.file_name = info.fileName;
@@ -646,8 +648,24 @@ main().catch((e) => {
 /* ------------------------------------------------------------- sending */
 
 async function sendText(to, text) {
-  const digits = String(to || '').replace(/[^0-9]/g, '');
-  if (digits.length < 8 || digits.length > 15) {
+  const raw = String(to || '').trim();
+  let jid;
+  let digits;
+  if (raw.includes('@')) {
+    // allow the platform to reply to the exact chat it received from (phone JID or LID)
+    const [user, server] = raw.split('@');
+    const okServer = ['s.whatsapp.net', 'lid', 'g.us', 'c.us'].includes(server);
+    digits = user.replace(/[^0-9]/g, '');
+    if (!okServer || digits.length < 8 || digits.length > 20) {
+      const err = new Error('invalid_number');
+      err.code = 'invalid_number';
+      throw err;
+    }
+    jid = digits + '@' + server;
+  } else {
+    digits = raw.replace(/[^0-9]/g, '');
+  }
+  if (!jid && (digits.length < 8 || digits.length > 15)) {
     const err = new Error('invalid_number');
     err.code = 'invalid_number';
     throw err;
@@ -667,14 +685,14 @@ async function sendText(to, text) {
     err.code = 'not_connected';
     throw err;
   }
-  const jid = digits + '@s.whatsapp.net';
+  if (!jid) jid = digits + '@s.whatsapp.net';
   try {
     const sent = await sock.sendMessage(jid, { text: String(text) });
     const id = (sent && sent.key && sent.key.id) || '';
-    log.info({ to: digits, chars: String(text).length, id }, 'outbound message sent');
-    return { messageId: id, to: digits, at: new Date().toISOString() };
+    log.info({ to: jid, chars: String(text).length, id }, 'outbound message sent');
+    return { messageId: id, to: jid, at: new Date().toISOString() };
   } catch (e) {
-    log.warn({ to: digits, err: String((e && e.message) || e) }, 'outbound message failed');
+    log.warn({ to: jid, err: String((e && e.message) || e) }, 'outbound message failed');
     const err = new Error('send_failed: ' + String((e && e.message) || e));
     err.code = 'send_failed';
     throw err;
