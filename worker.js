@@ -79,22 +79,64 @@ function bridgeUrl(action) {
   return u.toString();
 }
 
-async function post(action, body) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15000);
-  try {
-    const res = await fetch(bridgeUrl(action), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: ctrl.signal,
-    });
-    const text = await res.text();
-    if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + text.slice(0, 180));
-    return text;
-  } finally {
-    clearTimeout(timer);
+let cookieJar = '';
+
+function cookieHeader() {
+  return cookieJar ? { Cookie: cookieJar } : {};
+}
+
+function absorbCookies(res, text) {
+  const pairs = [];
+  const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+  for (const c of setCookies) {
+    const kv = String(c).split(';')[0].trim();
+    if (kv) pairs.push(kv);
   }
+  const scripted = text.match(/document\.cookie\s*=\s*"([^"]+)"/g) || [];
+  for (const s of scripted) {
+    const kv = s.match(/"([^"]+)"/)[1];
+    if (kv) pairs.push(kv);
+  }
+  const seen = new Set(cookieJar.split('; ').filter(Boolean).map((p) => p.split('=')[0]));
+  for (const kv of pairs) {
+    const name = kv.split('=')[0];
+    if (!seen.has(name)) {
+      cookieJar = cookieJar ? cookieJar + '; ' + kv : kv;
+      seen.add(name);
+    }
+  }
+}
+
+async function post(action, body) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15000);
+    try {
+      const res = await fetch(bridgeUrl(action), {
+        method: 'POST',
+        headers: Object.assign({ 'Content-Type': 'application/json' }, cookieHeader()),
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+      const text = await res.text();
+      const challenged = res.status === 409 || /document\.cookie/.test(text.slice(0, 300));
+      if (challenged) {
+        absorbCookies(res, text);
+        lastErr = new Error('HTTP ' + res.status + ' challenge ' + text.slice(0, 120));
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
+        throw lastErr;
+      }
+      if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + text.slice(0, 180));
+      return text;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr || new Error('bridge request failed');
 }
 
 /* ------------------------------------------------------------------ png */
