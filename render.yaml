@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: wa-bridge
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node app.js
+    healthCheckPath: /health
+    envVars:
+      - key: BRIDGE_BASE_URL
+        sync: false
+      - key: BRIDGE_TOKEN
+        sync: false
+      - key: WA_NUMBER
+        sync: false
+      - key: PAIR_TOKEN
+        sync: false
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: AUTH_PREFIX
+        value: "wa-bridge:"
+      - key: HEARTBEAT_SECONDS
+        value: "60"
+      - key: FRAME_SECONDS
+        value: "60"
+      - key: TZ_NAME
+        value: "Africa/Cairo"

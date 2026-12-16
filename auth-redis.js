@@ -1,0 +1,77 @@
+'use strict';
+/**
+ * Baileys auth state backed by Upstash Redis over its REST API.
+ * Works on hosts with an ephemeral filesystem (Render free, etc.).
+ *
+ * Env: UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN
+ */
+
+const { initAuthCreds, BufferJSON } = require('@whiskeysockets/baileys');
+
+function makeClient(url, token, prefix) {
+  const base = url.replace(/\/$/, '');
+  const key = (k) => encodeURIComponent(prefix + k);
+
+  async function get(k) {
+    const r = await fetch(`${base}/get/${key(k)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!r.ok) throw new Error('redis get ' + r.status + ' ' + (await r.text()).slice(0, 120));
+    const j = await r.json();
+    if (!j || j.result == null) return null;
+    return JSON.parse(j.result, BufferJSON.reviver);
+  }
+
+  async function set(k, value) {
+    const body = JSON.stringify(value, BufferJSON.replacer);
+    const r = await fetch(`${base}/set/${key(k)}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'text/plain' },
+      body,
+    });
+    if (!r.ok) throw new Error('redis set ' + r.status + ' ' + (await r.text()).slice(0, 120));
+  }
+
+  async function del(k) {
+    await fetch(`${base}/del/${key(k)}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+  }
+
+  return { get, set, del };
+}
+
+async function useRedisAuthState(prefix, url, token) {
+  const store = makeClient(url, token, prefix);
+  const creds = (await store.get('creds')) || initAuthCreds();
+
+  return {
+    state: {
+      creds,
+      keys: {
+        get: async (type, ids) => {
+          const out = {};
+          for (const id of ids) {
+            const v = await store.get(`keys:${type}:${id}`);
+            if (v != null) out[id] = type === 'app-state-sync-key' ? v : v;
+          }
+          return out;
+        },
+        set: async (data) => {
+          for (const type of Object.keys(data)) {
+            for (const id of Object.keys(data[type] || {})) {
+              const v = data[type][id];
+              if (v == null) await store.del(`keys:${type}:${id}`);
+              else await store.set(`keys:${type}:${id}`, v);
+            }
+          }
+        },
+      },
+    },
+    saveCreds: () => store.set('creds', creds),
+    reset: async () => { await store.del('creds'); },
+  };
+}
+
+module.exports = { useRedisAuthState };

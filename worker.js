@@ -1,0 +1,435 @@
+'use strict';
+/**
+ * WhatsApp worker for the Social Control wa_bridge endpoint.
+ * Baileys only: no Chromium, no Puppeteer, no paid service.
+ *
+ * What it does
+ *   - pairs the number with a phone-number pairing code (no QR)
+ *   - keeps the session in ./auth (re-pair once, then it reconnects by itself)
+ *   - posts a heartbeat and a frame to the bridge every minute
+ *   - forwards incoming messages to /inbound in the shape the bridge expects
+ *
+ * It never sends outgoing messages. Sending stays controlled by the panel.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
+const pino = require('pino');
+const {
+  makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  Browsers,
+} = require('@whiskeysockets/baileys');
+const { useRedisAuthState } = require('./auth-redis');
+
+/* ------------------------------------------------------------------ env */
+
+function loadEnv(file) {
+  if (!fs.existsSync(file)) return;
+  const text = fs.readFileSync(file, 'utf8');
+  for (const line of text.split(/\r?\n/)) {
+    const s = line.trim();
+    if (!s || s.startsWith('#')) continue;
+    const i = s.indexOf('=');
+    if (i < 1) continue;
+    const key = s.slice(0, i).trim();
+    let val = s.slice(i + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (process.env[key] === undefined) process.env[key] = val;
+  }
+}
+
+loadEnv(path.join(__dirname, '.env'));
+
+const cfg = {
+  base: (process.env.BRIDGE_BASE_URL || '').trim(),
+  token: (process.env.BRIDGE_TOKEN || '').trim(),
+  number: (process.env.WA_NUMBER || '').replace(/[^0-9]/g, ''),
+  authDir: path.resolve(__dirname, process.env.AUTH_DIR || 'auth'),
+  heartbeat: Math.max(20, parseInt(process.env.HEARTBEAT_SECONDS || '60', 10) || 60),
+  frame: Math.max(20, parseInt(process.env.FRAME_SECONDS || '60', 10) || 60),
+  tz: process.env.TZ_NAME || 'Africa/Cairo',
+  logLevel: process.env.LOG_LEVEL || 'info',
+  noWa: process.env.WA_DISABLED === '1' || process.argv.includes('--no-wa'),
+  pairOnly: process.argv.includes('--pair'),
+};
+
+const missing = [];
+if (!cfg.base) missing.push('BRIDGE_BASE_URL');
+if (!cfg.token) missing.push('BRIDGE_TOKEN');
+if (!cfg.number && !cfg.noWa) missing.push('WA_NUMBER');
+if (missing.length) {
+  console.error('Missing settings in .env: ' + missing.join(', ') + '  (see .env.example)');
+  process.exit(2);
+}
+
+const log = pino({ level: cfg.logLevel });
+
+/* ----------------------------------------------------------------- http */
+
+function bridgeUrl(action) {
+  const u = new URL(cfg.base);
+  u.searchParams.set('t', cfg.token);
+  u.searchParams.set('action', action);
+  return u.toString();
+}
+
+async function post(action, body) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  try {
+    const res = await fetch(bridgeUrl(action), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + text.slice(0, 180));
+    return text;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* ------------------------------------------------------------------ png */
+/* The bridge stores a frame image. Baileys has no screen, so we send a tiny
+   valid PNG that carries the worker state in its text chunk.               */
+
+const CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c;
+  }
+  return t;
+})();
+
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const body = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body), 0);
+  return Buffer.concat([len, body, crc]);
+}
+
+function makeFramePng(note) {
+  const w = 8;
+  const h = 8;
+  const stride = w * 3 + 1;
+  const raw = Buffer.alloc(stride * h);
+  for (let y = 0; y < h; y++) {
+    raw[y * stride] = 0;
+    for (let x = 0; x < w; x++) {
+      const o = y * stride + 1 + x * 3;
+      raw[o] = 37;
+      raw[o + 1] = 211;
+      raw[o + 2] = 102;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const comment = ('worker: ' + (note || 'baileys') + ' ').padEnd(700, '.').slice(0, 700);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('tEXt', Buffer.from('Comment\0' + comment, 'latin1')),
+    pngChunk('IDAT', zlib.deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+/* ----------------------------------------------------------------- time */
+
+function fmtLocal(ts) {
+  const d = ts ? new Date(Number(ts) * 1000) : new Date();
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: cfg.tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(d);
+  const g = (k) => (parts.find((p) => p.type === k) || {}).value || '00';
+  return `${g('year')}-${g('month')}-${g('day')} ${g('hour')}:${g('minute')}:${g('second')}`;
+}
+
+/* ---------------------------------------------------------------- state */
+
+let sessionState = 'starting';
+let sock = null;
+let lastPairAt = 0;
+let pairingCode = '';
+let authBackend = 'file';
+let stopping = false;
+
+async function sendBeat(note) {
+  try {
+    await post('beat', { state: sessionState, number: cfg.number, note: note || '' });
+    log.debug({ state: sessionState }, 'beat ok');
+  } catch (e) {
+    log.warn({ err: String(e.message || e) }, 'beat failed');
+  }
+}
+
+async function sendFrame(note) {
+  try {
+    const png = makeFramePng(sessionState + ' ' + (note || ''));
+    const res = await post('frame', {
+      image_base64: png.toString('base64'),
+      state: sessionState,
+      number: cfg.number,
+      note: note || '',
+    });
+    log.debug({ bytes: png.length, res }, 'frame ok');
+  } catch (e) {
+    log.warn({ err: String(e.message || e) }, 'frame failed');
+  }
+}
+
+/* --------------------------------------------------------------- baileys */
+
+function messageText(m) {
+  const msg = m.message || {};
+  return (
+    msg.conversation ||
+    (msg.extendedTextMessage && msg.extendedTextMessage.text) ||
+    (msg.imageMessage && msg.imageMessage.caption) ||
+    (msg.videoMessage && msg.videoMessage.caption) ||
+    (msg.documentMessage && msg.documentMessage.caption) ||
+    ''
+  ).trim();
+}
+
+function fmtCode(code) {
+  const s = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return s.length === 8 ? s.slice(0, 4) + '-' + s.slice(4) : s;
+}
+
+async function requestPairingCode() {
+  if (cfg.noWa) return;
+  if (Date.now() - lastPairAt < 55000) return;
+  lastPairAt = Date.now();
+  try {
+    const code = await sock.requestPairingCode(cfg.number);
+    pairingCode = fmtCode(code);
+    sessionState = 'pairing';
+    console.log('\n==============================================');
+    console.log('  PAIRING CODE : ' + pairingCode);
+    console.log('  NUMBER       : +' + cfg.number);
+    console.log('  Phone: WhatsApp > Linked devices > Link a device');
+    console.log('         > Link with phone number instead > type the code');
+    console.log('  The code is replaced by a new one about every 3 minutes.');
+    console.log('==============================================\n');
+    await sendBeat('pairing code issued');
+    if (cfg.pairOnly) setTimeout(() => process.exit(0), 1500);
+  } catch (e) {
+    log.warn({ err: String(e.message || e) }, 'pairing code request failed');
+  }
+}
+
+async function startSocket() {
+  let authState, saveCreds;
+  if (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) {
+    const redis = await useRedisAuthState(process.env.AUTH_PREFIX || 'wa-bridge:', process.env.UPSTASH_REDIS_REST_URL, process.env.UPSTASH_REDIS_REST_TOKEN);
+    authState = redis.state;
+    saveCreds = redis.saveCreds;
+    authBackend = 'redis';
+    log.info('auth state: Upstash Redis');
+  } else {
+    const file = await useMultiFileAuthState(cfg.authDir);
+    authState = file.state;
+    saveCreds = file.saveCreds;
+    authBackend = 'file';
+    log.info({ dir: cfg.authDir }, 'auth state: local files');
+  }
+  let version;
+  try {
+    ({ version } = await fetchLatestBaileysVersion());
+  } catch (e) {
+    log.warn({ err: String(e.message || e) }, 'version fetch failed, using library default');
+  }
+
+  sock = makeWASocket({
+    auth: authState,
+    version,
+    logger: pino({ level: 'silent' }),
+    browser: (Browsers && Browsers.ubuntu && Browsers.ubuntu('Chrome')) || ['Ubuntu', 'Chrome', '22.04'],
+    markOnlineOnConnect: false,
+    syncFullHistory: false,
+    generateHighQualityLinkPreview: false,
+    connectTimeoutMs: 60000,
+    defaultQueryTimeoutMs: 60000,
+  });
+
+  sock.ev.on('creds.update', saveCreds);
+
+  sock.ev.on('connection.update', async (u) => {
+    const { connection, lastDisconnect, qr } = u;
+
+    if (qr && !authState.creds.registered) {
+      sessionState = sessionState === 'connected' ? sessionState : 'pairing';
+      await requestPairingCode();
+    }
+
+    if (connection === 'open') {
+      sessionState = 'connected';
+      log.info({ number: cfg.number }, 'session open');
+      await sendFrame('session open');
+      await sendBeat('session open');
+    }
+
+    if (connection === 'close') {
+      const code = lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
+        ? lastDisconnect.error.output.statusCode
+        : 0;
+      const loggedOut = code === DisconnectReason.loggedOut || code === 401;
+      sessionState = loggedOut ? 'logged_out' : 'reconnecting';
+      log.warn({ code, loggedOut }, 'connection closed');
+      await sendBeat('connection closed (' + code + ')');
+      if (loggedOut) {
+        console.error('\nSession was unlinked on the phone. Delete the auth folder and run --pair again.\n');
+        process.exit(1);
+      }
+      if (stopping) return;
+      setTimeout(() => {
+        startSocket().catch((e) => {
+          log.error({ err: String(e.message || e) }, 'restart failed');
+          setTimeout(() => startSocket().catch(() => {}), 10000);
+        });
+      }, 3000);
+    }
+  });
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify' || !Array.isArray(messages)) return;
+    const out = [];
+    for (const m of messages) {
+      try {
+        if (!m.message || !m.key || m.key.fromMe) continue;
+        const jid = m.key.remoteJid || '';
+        if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter')) continue;
+        const from = jid.split('@')[0].split(':')[0];
+        const body = messageText(m);
+        if (!from || !body) continue;
+        const row = {
+          from,
+          name: m.pushName || '',
+          body,
+          at: fmtLocal(m.messageTimestamp),
+          id: m.key.id || '',
+        };
+        if (jid.endsWith('@g.us')) row.group = true;
+        out.push(row);
+      } catch (e) {
+        log.warn({ err: String(e.message || e) }, 'skipped a message');
+      }
+    }
+    if (!out.length) return;
+    try {
+      const res = await post('inbound', { messages: out });
+      log.info({ count: out.length, res }, 'inbound forwarded');
+    } catch (e) {
+      log.error({ err: String(e.message || e) }, 'inbound failed');
+    }
+  });
+
+  return sock;
+}
+
+/* ------------------------------------------------------------------ main */
+
+async function main() {
+  log.info({ bridge: cfg.base, number: cfg.number, noWa: cfg.noWa }, 'worker starting');
+
+  if (!cfg.noWa) {
+    await startSocket();
+  } else {
+    log.info('WA_DISABLED=1: endpoint self-test only');
+    sessionState = 'starting';
+  }
+
+  setInterval(() => {
+    if (!stopping) sendBeat('');
+  }, cfg.heartbeat * 1000);
+
+  setInterval(() => {
+    if (!stopping) sendFrame('');
+  }, cfg.frame * 1000);
+
+  // keep re-issuing a pairing code while the number is not linked yet
+  setInterval(() => {
+    if (!stopping && !cfg.noWa && sessionState === 'pairing') requestPairingCode();
+  }, 7200000);
+
+  await sendFrame('worker started');
+  await sendBeat('worker started');
+
+  // Test hook: posts one sample inbound row so the bridge side can be checked
+  // without a phone. Needs both the flag and ALLOW_SELF_TEST=1.
+  if (process.argv.includes('--self-test-inbound') && process.env.ALLOW_SELF_TEST === '1') {
+    const sample = {
+      from: '201000000000',
+      name: 'self test',
+      body: 'self test message from the worker',
+      at: fmtLocal(),
+      id: 'self-test-' + Date.now(),
+    };
+    const res = await post('inbound', { messages: [sample] });
+    log.info({ res }, 'self test inbound sent');
+    setTimeout(() => process.exit(0), 500);
+  }
+}
+
+function shutdown(sig) {
+  stopping = true;
+  log.info({ sig }, 'shutting down');
+  try {
+    if (sock && sock.end) sock.end(undefined);
+  } catch (e) {}
+  setTimeout(() => process.exit(0), 500);
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('unhandledRejection', (e) => log.error({ err: String((e && e.message) || e) }, 'unhandled rejection'));
+
+main().catch((e) => {
+  console.error('fatal:', e && e.message ? e.message : e);
+  process.exit(1);
+});
+
+
+/* ------------------------------------------------------- http control api */
+
+module.exports = {
+  cfg,
+  // force=true ignores the 55s throttle so /pair always returns a fresh code
+  requestPairingCode: async (force) => {
+    if (force) lastPairAt = 0;
+    await requestPairingCode();
+    return pairingCode;
+  },
+  getState: () => sessionState,
+  getPairingCode: () => pairingCode,
+  authBackend: () => authBackend,
+};
