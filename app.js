@@ -2,6 +2,7 @@
 /**
  * HTTP control surface for the WA bridge worker (Render / any PaaS).
  *
+ *   GET  /ping           -> "ok" (tiny body for keep-alive pingers)
  *   GET  /health         -> worker state: state, number, paired, lastError
  *   GET  /pair?token=... -> asks WhatsApp for a fresh pairing code
  *   GET  /qr?token=...   -> the current pairing QR as a data URL (PNG)
@@ -109,6 +110,13 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders(req));
     return res.end();
+  }
+
+  if (url.pathname === '/ping') {
+    // tiny body on purpose: keep-alive pingers reject large responses
+    noteRequest(req, 200);
+    res.writeHead(200, Object.assign({ 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }, corsHeaders(req)));
+    return res.end('ok');
   }
 
   if (url.pathname === '/health' || url.pathname === '/') {
