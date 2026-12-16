@@ -39,7 +39,28 @@ function makeClient(url, token, prefix) {
     });
   }
 
-  return { get, set, del };
+  async function clearAll() {
+    let cursor = '0';
+    do {
+      const r = await fetch(`${base}/scan/${encodeURIComponent(cursor)}/match/${encodeURIComponent(prefix + '*')}/count/100`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!r.ok) throw new Error('redis scan ' + r.status + ' ' + (await r.text()).slice(0, 120));
+      const j = await r.json();
+      const result = (j && j.result) || [];
+      cursor = String(result[0] || '0');
+      const keys = result[1] || [];
+      if (keys.length) {
+        const delRes = await fetch(`${base}/del/${keys.map(encodeURIComponent).join('/')}`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!delRes.ok) throw new Error('redis del ' + delRes.status + ' ' + (await delRes.text()).slice(0, 120));
+      }
+    } while (cursor !== '0');
+  }
+
+  return { get, set, del, clearAll };
 }
 
 async function useRedisAuthState(prefix, url, token) {
@@ -71,6 +92,7 @@ async function useRedisAuthState(prefix, url, token) {
     },
     saveCreds: () => store.set('creds', creds),
     reset: async () => { await store.del('creds'); },
+    clearAll: () => store.clearAll(),
   };
 }
 
@@ -121,6 +143,15 @@ function useIoredisAuthState(prefix, url) {
       },
     },
     saveCreds: () => set('creds', creds),
+    reset: async () => { await del('creds'); },
+    clearAll: async () => {
+      let cursor = '0';
+      do {
+        const [next, keys] = await client.scan(cursor, 'MATCH', prefix + '*', 'COUNT', 100);
+        cursor = next;
+        if (keys.length) await client.del(keys);
+      } while (cursor !== '0');
+    },
   }));
 }
 

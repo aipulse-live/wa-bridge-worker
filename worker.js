@@ -223,12 +223,19 @@ let lastPairAt = 0;
 let pairingCode = '';
 let authBackend = 'file';
 let stopping = false;
+let lastError = '';
+let lastQr = '';
+let lastQrAt = 0;
+let loggingOut = false;
+let clearAuthFn = null;
+let credsRef = null;
 
 async function sendBeat(note) {
   try {
     await post('beat', { state: sessionState, number: cfg.number, note: note || '' });
     log.debug({ state: sessionState }, 'beat ok');
   } catch (e) {
+    lastError = ('bridge beat: ' + String((e && e.message) || e)).slice(0, 200);
     log.warn({ err: String(e.message || e) }, 'beat failed');
   }
 }
@@ -244,6 +251,7 @@ async function sendFrame(note) {
     });
     log.debug({ bytes: png.length, res }, 'frame ok');
   } catch (e) {
+    lastError = ('bridge frame: ' + String((e && e.message) || e)).slice(0, 200);
     log.warn({ err: String(e.message || e) }, 'frame failed');
   }
 }
@@ -285,6 +293,7 @@ async function requestPairingCode() {
     await sendBeat('pairing code issued');
     if (cfg.pairOnly) setTimeout(() => process.exit(0), 1500);
   } catch (e) {
+    lastError = ('pairing: ' + String((e && e.message) || e)).slice(0, 200);
     log.warn({ err: String(e.message || e) }, 'pairing code request failed');
   }
 }
@@ -296,12 +305,20 @@ async function startSocket() {
     authState = redis.state;
     saveCreds = redis.saveCreds;
     authBackend = 'redis';
+    clearAuthFn = async () => {
+      if (typeof redis.clearAll === 'function') await redis.clearAll();
+      else await redis.reset();
+    };
     log.info('auth state: Upstash Redis (REST)');
   } else if (process.env.REDIS_URL) {
     const redis = await useIoredisAuthState(process.env.AUTH_PREFIX || 'wa-bridge:', process.env.REDIS_URL);
     authState = redis.state;
     saveCreds = redis.saveCreds;
     authBackend = 'redis';
+    clearAuthFn = async () => {
+      if (typeof redis.clearAll === 'function') await redis.clearAll();
+      else await redis.reset();
+    };
     log.info('auth state: Redis (REDIS_URL)');
   } else {
     const file = await useMultiFileAuthState(cfg.authDir);
@@ -316,6 +333,8 @@ async function startSocket() {
   } catch (e) {
     log.warn({ err: String(e.message || e) }, 'version fetch failed, using library default');
   }
+
+  credsRef = () => authState.creds;
 
   sock = makeWASocket({
     auth: authState,
@@ -334,6 +353,11 @@ async function startSocket() {
   sock.ev.on('connection.update', async (u) => {
     const { connection, lastDisconnect, qr } = u;
 
+    if (qr) {
+      lastQr = qr;
+      lastQrAt = Date.now();
+    }
+
     if (qr && !authState.creds.registered) {
       sessionState = sessionState === 'connected' ? sessionState : 'pairing';
       await requestPairingCode();
@@ -341,6 +365,9 @@ async function startSocket() {
 
     if (connection === 'open') {
       sessionState = 'connected';
+      lastError = '';
+      lastQr = '';
+      lastQrAt = 0;
       log.info({ number: cfg.number }, 'session open');
       await sendFrame('session open');
       await sendBeat('session open');
@@ -352,10 +379,12 @@ async function startSocket() {
         : 0;
       const loggedOut = code === DisconnectReason.loggedOut || code === 401;
       sessionState = loggedOut ? 'logged_out' : 'reconnecting';
+      lastError = 'connection closed (' + code + ')';
       log.warn({ code, loggedOut }, 'connection closed');
       await sendBeat('connection closed (' + code + ')');
       if (loggedOut) {
         console.error('\nSession was unlinked on the phone. Delete the auth folder and run --pair again.\n');
+        if (loggingOut) return;
         process.exit(1);
       }
       if (stopping) return;
@@ -469,6 +498,46 @@ main().catch((e) => {
 
 /* ------------------------------------------------------- http control api */
 
+/* --------------------------------------------------------- qr + logout */
+
+async function getQrDataUrl() {
+  if (!lastQr) return null;
+  if (Date.now() - lastQrAt > 60000) return null;
+  const QRCode = require('qrcode');
+  return QRCode.toDataURL(lastQr, { margin: 1, width: 320 });
+}
+
+async function logout() {
+  loggingOut = true;
+  stopping = true;
+  lastError = '';
+  try {
+    if (sock && typeof sock.logout === 'function') await sock.logout();
+  } catch (e) {
+    lastError = 'logout: ' + String((e && e.message) || e);
+  }
+  try {
+    if (clearAuthFn) await clearAuthFn();
+  } catch (e) {
+    lastError = 'clear auth: ' + String((e && e.message) || e);
+  }
+  try {
+    if (sock && sock.end) sock.end(undefined);
+  } catch (e) {}
+  sock = null;
+  credsRef = null;
+  lastQr = '';
+  lastQrAt = 0;
+  pairingCode = '';
+  lastPairAt = 0;
+  sessionState = 'logged_out';
+  stopping = false;
+  loggingOut = false;
+  setTimeout(() => {
+    startSocket().catch((e) => log.error({ err: String((e && e.message) || e) }, 'restart after logout failed'));
+  }, 1500);
+}
+
 module.exports = {
   cfg,
   // force=true ignores the 55s throttle so /pair always returns a fresh code
@@ -479,5 +548,17 @@ module.exports = {
   },
   getState: () => sessionState,
   getPairingCode: () => pairingCode,
+  getLastError: () => lastError,
+  isPaired: () => {
+    try {
+      if (sessionState === 'connected') return true;
+      const c = credsRef && credsRef();
+      return Boolean(c && c.registered);
+    } catch (e) {
+      return false;
+    }
+  },
+  getQrDataUrl,
+  logout,
   authBackend: () => authBackend,
 };
