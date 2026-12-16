@@ -331,6 +331,13 @@ function describeMessage(m) {
   };
 }
 
+function mediaTypeFor(kind) {
+  if (kind === 'voice' || kind === 'audio') return 'audio';
+  if (kind === 'image' || kind === 'sticker') return 'image';
+  if (kind === 'video') return 'video';
+  return 'document';
+}
+
 function extForMime(mime) {
   const m = String(mime || '').toLowerCase();
   if (m.includes('ogg')) return '.ogg';
@@ -519,6 +526,7 @@ async function startSocket() {
                 log.warn({ from, bytes: buf.length }, 'inbound media too large, skipped');
               } else {
                 row.media_base64 = buf.toString('base64');
+                row.media_type = mediaTypeFor(info.kind);
                 row.media_mime = info.mime || 'application/octet-stream';
                 row.media_name = info.fileName || ('wa-' + (m.key.id || Date.now()) + extForMime(info.mime));
                 row.media_bytes = buf.length;
