@@ -270,6 +270,64 @@ function messageText(m) {
   ).trim();
 }
 
+/* Unwrap disappearing/view-once wrappers so the real content is inspected. */
+function innerMessage(m) {
+  const msg = (m && m.message) || {};
+  const wrapped =
+    (msg.ephemeralMessage && msg.ephemeralMessage.message) ||
+    (msg.viewOnceMessage && msg.viewOnceMessage.message) ||
+    (msg.viewOnceMessageV2 && msg.viewOnceMessageV2.message) ||
+    (msg.documentWithCaptionMessage && msg.documentWithCaptionMessage.message);
+  return wrapped || msg;
+}
+
+/* Classify an inbound message: kind, a human-readable body fallback and
+   media facts the bridge can store. Text bodies stay exactly as sent. */
+function describeMessage(m) {
+  const msg = innerMessage(m);
+  const text = messageText({ message: msg });
+  const pick = (k) => (msg && msg[k]) || null;
+
+  const media = pick('imageMessage') || pick('videoMessage') || pick('audioMessage')
+    || pick('stickerMessage') || pick('documentMessage');
+
+  let kind = 'text';
+  if (pick('audioMessage')) kind = pick('audioMessage').ptt ? 'voice' : 'audio';
+  else if (pick('imageMessage')) kind = 'image';
+  else if (pick('videoMessage')) kind = 'video';
+  else if (pick('stickerMessage')) kind = 'sticker';
+  else if (pick('documentMessage')) kind = 'document';
+  else if (pick('locationMessage')) kind = 'location';
+  else if (pick('contactMessage') || pick('contactsArrayMessage')) kind = 'contact';
+  else if (pick('reactionMessage')) kind = 'reaction';
+  else if (!text) kind = 'other';
+
+  let fallback = text;
+  if (!fallback) {
+    if (kind === 'voice' || kind === 'audio') {
+      const secs = Number(media && media.seconds) || 0;
+      fallback = '[' + (kind === 'voice' ? 'رسالة صوتية' : 'ملف صوتي') + (secs ? ' ' + secs + ' ث' : '') + ']';
+    } else if (kind === 'image') fallback = '[صورة]';
+    else if (kind === 'video') fallback = '[فيديو]';
+    else if (kind === 'sticker') fallback = '[ستيكر]';
+    else if (kind === 'document') fallback = '[ملف' + (media && media.fileName ? ': ' + media.fileName : '') + ']';
+    else if (kind === 'location') fallback = '[موقع]';
+    else if (kind === 'contact') fallback = '[جهة اتصال]';
+    else if (kind === 'reaction') fallback = '[تفاعل]';
+    else fallback = '[رسالة غير مدعومة]';
+  }
+
+  return {
+    kind,
+    text,
+    body: fallback,
+    mime: (media && media.mimetype) || '',
+    seconds: media && media.seconds ? Number(media.seconds) : 0,
+    fileName: (media && media.fileName) || '',
+    hasMedia: Boolean(media),
+  };
+}
+
 function fmtCode(code) {
   const s = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   return s.length === 8 ? s.slice(0, 4) + '-' + s.slice(4) : s;
@@ -406,15 +464,37 @@ async function startSocket() {
         const jid = m.key.remoteJid || '';
         if (!jid || jid === 'status@broadcast' || jid.endsWith('@newsletter')) continue;
         const from = jid.split('@')[0].split(':')[0];
-        const body = messageText(m);
-        if (!from || !body) continue;
+        const info = describeMessage(m);
+        if (!from) continue;
+        log.info(
+          {
+            from,
+            kind: info.kind,
+            hasText: Boolean(info.text),
+            hasMedia: info.hasMedia,
+            mime: info.mime || undefined,
+            seconds: info.seconds || undefined,
+            fileName: info.fileName || undefined,
+          },
+          'inbound message',
+        );
         const row = {
           from,
           name: m.pushName || '',
-          body,
+          body: info.body,
+          // the bridge has accepted more than one field name for the text;
+          // send the same value under each so nothing arrives empty
+          text: info.body,
+          message: info.body,
+          type: info.kind,
           at: fmtLocal(m.messageTimestamp),
           id: m.key.id || '',
         };
+        if (info.mime) row.mime = info.mime;
+        if (info.seconds) row.seconds = info.seconds;
+        if (info.fileName) row.file_name = info.fileName;
+        if (info.hasMedia) row.has_media = true;
+        if (info.kind !== 'text') row.caption = info.text || '';
         if (jid.endsWith('@g.us')) row.group = true;
         out.push(row);
       } catch (e) {
