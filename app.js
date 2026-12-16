@@ -6,6 +6,7 @@
  *   GET  /pair?token=... -> asks WhatsApp for a fresh pairing code
  *   GET  /qr?token=...   -> the current pairing QR as a data URL (PNG)
  *   POST /logout?token=..-> unlinks the device and clears the session in Upstash
+ *   POST /send?token=... -> sends a WhatsApp text message: {"to":"2010...","text":"..."}
  *
  * CORS: the platform origin (https://www.egyptgoogle.com) may call these.
  */
@@ -45,6 +46,24 @@ function json(req, res, code, body) {
   );
   res.writeHead(code, headers);
   res.end(JSON.stringify(body));
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) {
+        reject(new Error('too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
 }
 
 function tokenOk(url) {
@@ -131,6 +150,38 @@ const server = http.createServer(async (req, res) => {
       });
     } catch (e) {
       return json(req, res, 500, { ok: false, error: String((e && e.message) || e) });
+    }
+  }
+
+  if (url.pathname === '/send') {
+    if (!tokenOk(url)) return json(req, res, 401, { ok: false, error: 'bad token' });
+    if (req.method !== 'POST') return json(req, res, 405, { ok: false, error: 'use POST' });
+    let body = '';
+    try {
+      body = await readBody(req, 65536);
+    } catch (e) {
+      return json(req, res, 413, { ok: false, error: 'body too large' });
+    }
+    let payload = null;
+    try {
+      payload = JSON.parse(body || '{}');
+    } catch (e) {
+      return json(req, res, 400, { ok: false, error: 'invalid_json' });
+    }
+    const to = payload && (payload.to || payload.number || payload.phone);
+    const text = payload && (payload.text || payload.message || payload.body);
+    if (!to) return json(req, res, 400, { ok: false, error: 'missing_to' });
+    if (!text) return json(req, res, 400, { ok: false, error: 'missing_text' });
+    if (String(text).length > 4096) {
+      return json(req, res, 413, { ok: false, error: 'text_too_long', maxChars: 4096 });
+    }
+    try {
+      const out = await worker.sendText(to, text);
+      return json(req, res, 200, { ok: true, messageId: out.messageId, to: out.to, at: out.at });
+    } catch (e) {
+      const code = (e && e.code) || 'send_failed';
+      const status = code === 'not_connected' || code === 'wa_disabled' ? 503 : code === 'send_failed' ? 502 : 400;
+      return json(req, res, status, { ok: false, error: code, detail: String((e && e.message) || e) });
     }
   }
 
