@@ -3,7 +3,7 @@
  * HTTP control surface for the WA bridge worker (Render / any PaaS).
  *
  *   GET  /ping           -> "ok" (tiny body for keep-alive pingers)
- *   GET  /health         -> worker state: state, number, paired, lastError
+ *   GET  /health         -> public: ok, state, paired (no numbers). With X-Bridge-Token: adds number.
  *   GET  /pair?token=... -> asks WhatsApp for a fresh pairing code
  *   GET  /qr?token=...   -> the current pairing QR as a data URL (PNG)
  *   POST /logout?token=..-> unlinks the device and clears the session in Upstash
@@ -13,6 +13,7 @@
  */
 
 const http = require('http');
+const crypto = require('crypto');
 const worker = require('./worker.js');
 
 const PORT = process.env.PORT || 3000;
@@ -104,6 +105,19 @@ function tokenOk(url) {
   return Boolean(PAIR_TOKEN) && url.searchParams.get('token') === PAIR_TOKEN;
 }
 
+// Server-to-server auth for /health details: token travels in a header, never in the URL.
+function headerTokenOk(req) {
+  const direct = String(req.headers['x-bridge-token'] || '').trim();
+  const auth = String(req.headers.authorization || '');
+  const bearer = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
+  const given = direct || bearer;
+  if (!PAIR_TOKEN || !given) return false;
+  const a = Buffer.from(given, 'utf8');
+  const b = Buffer.from(PAIR_TOKEN, 'utf8');
+  if (a.length !== b.length) return false;
+  try { return crypto.timingSafeEqual(a, b); } catch (e) { return false; }
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
@@ -120,22 +134,19 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url.pathname === '/health' || url.pathname === '/') {
-    return json(req, res, 200, {
+    // Public body is deliberately minimal: no numbers, no pairing code, no counters.
+    const body = {
       ok: true,
       service: 'wa-bridge',
       state: worker.getState(),
-      number: worker.cfg.number,
       paired: worker.isPaired(),
-      lastError: worker.getLastError() || null,
-      auth: worker.authBackend(),
-      pairingCode: worker.getPairingCode() || null,
-      sends: sendStats,
-      requests: reqStats,
-      pid: process.pid,
-      startedAt: startedAt.toISOString(),
       uptimeSeconds: Math.round(process.uptime()),
       rssMb: Math.round(process.memoryUsage().rss / 1048576),
-    });
+    };
+    if (headerTokenOk(req)) {
+      body.number = worker.cfg.number;
+    }
+    return json(req, res, 200, body);
   }
 
   if (url.pathname === '/pair') {
