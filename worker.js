@@ -649,6 +649,62 @@ main().catch((e) => {
 
 /* ------------------------------------------------------------- sending */
 
+/* ------------------------------------------------- send watchdog helpers */
+
+/* A WhatsApp socket can report "connected" and still never resolve a send (zombie).
+   Every send is raced against SEND_TIMEOUT_MS; on timeout the socket is torn down and
+   rebuilt from the saved auth state, then the send is retried once. */
+const SEND_TIMEOUT_MS = Math.max(1000, parseInt(process.env.SEND_TIMEOUT_MS || '30000', 10) || 30000);
+let sendWatchdogReconnects = 0;
+let sendWatchdogLastReason = '';
+let reconnectInFlight = null;
+
+function sendWatchdogState() {
+  return { sendTimeoutMs: SEND_TIMEOUT_MS, reconnects: sendWatchdogReconnects, lastReason: sendWatchdogLastReason };
+}
+
+function reconnectNow(reason) {
+  if (reconnectInFlight) return reconnectInFlight;
+  sendWatchdogReconnects += 1;
+  sendWatchdogLastReason = String(reason || '');
+  reconnectInFlight = (async () => {
+    log.error({ reason: String(reason || ''), count: sendWatchdogReconnects }, 'send watchdog: socket looks dead, reconnecting');
+    try {
+      if (sock && sock.end) sock.end(new Error('send_watchdog_reconnect'));
+    } catch (e) {}
+    sessionState = 'reconnecting';
+    await new Promise((r) => setTimeout(r, 1500));
+    try {
+      await startSocket();
+      log.info({ count: sendWatchdogReconnects }, 'send watchdog: reconnect started');
+    } catch (e) {
+      log.error({ err: String((e && e.message) || e) }, 'send watchdog: reconnect failed');
+    }
+    reconnectInFlight = null;
+  })();
+  return reconnectInFlight;
+}
+
+function withSendTimeout(promise, ms) {
+  let timer = null;
+  return Promise.race([
+    promise.finally(() => { if (timer) clearTimeout(timer); }),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const e = new Error('send_timeout after ' + ms + 'ms');
+        e.code = 'send_timeout';
+        reject(e);
+      }, ms);
+    }),
+  ]);
+}
+
+async function sendOnce(jid, text) {
+  const sent = await withSendTimeout(sock.sendMessage(jid, { text: String(text) }), SEND_TIMEOUT_MS);
+  const id = (sent && sent.key && sent.key.id) || '';
+  return { id, to: jid, at: new Date().toISOString() };
+}
+
 async function sendText(to, text) {
   const raw = String(to || '').trim();
   let jid;
@@ -689,11 +745,24 @@ async function sendText(to, text) {
   }
   if (!jid) jid = digits + '@s.whatsapp.net';
   try {
-    const sent = await sock.sendMessage(jid, { text: String(text) });
-    const id = (sent && sent.key && sent.key.id) || '';
-    log.info({ to: jid, chars: String(text).length, id }, 'outbound message sent');
-    return { messageId: id, to: jid, at: new Date().toISOString() };
+    const out = await sendOnce(jid, text);
+    log.info({ to: jid, chars: String(text).length, id: out.id }, 'outbound message sent');
+    return { messageId: out.id, to: jid, at: out.at };
   } catch (e) {
+    if (e && e.code === 'send_timeout') {
+      log.warn({ to: jid, timeoutMs: SEND_TIMEOUT_MS }, 'send watchdog: send did not return, reconnecting');
+      await reconnectNow('send timeout after ' + SEND_TIMEOUT_MS + 'ms');
+      try {
+        const out2 = await sendOnce(jid, text);
+        log.info({ to: jid, id: out2.id }, 'outbound message sent after reconnect');
+        return { messageId: out2.id, to: jid, at: out2.at, reconnected: true };
+      } catch (e2) {
+        log.error({ to: jid, err: String((e2 && e2.message) || e2) }, 'outbound message failed after reconnect');
+        const err2 = new Error('send_failed_after_reconnect: ' + String((e2 && e2.message) || e2));
+        err2.code = 'send_failed';
+        throw err2;
+      }
+    }
     log.warn({ to: jid, err: String((e && e.message) || e) }, 'outbound message failed');
     const err = new Error('send_failed: ' + String((e && e.message) || e));
     err.code = 'send_failed';
@@ -791,5 +860,6 @@ module.exports = {
   getQrDataUrl,
   logout,
   sendText,
+  sendWatchdogState,
   authBackend: () => authBackend,
 };
