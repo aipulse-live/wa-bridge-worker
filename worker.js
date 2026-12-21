@@ -672,14 +672,12 @@ function reconnectNow(reason) {
     try {
       if (sock && sock.end) sock.end(new Error('send_watchdog_reconnect'));
     } catch (e) {}
+    // Do NOT open a second socket here: ending the socket fires the existing
+    // connection-close handler, which restarts it after 3s. Opening one ourselves
+    // created two live sessions and WhatsApp answered 440 (connection replaced).
     sessionState = 'reconnecting';
-    await new Promise((r) => setTimeout(r, 1500));
-    try {
-      await startSocket();
-      log.info({ count: sendWatchdogReconnects }, 'send watchdog: reconnect started');
-    } catch (e) {
-      log.error({ err: String((e && e.message) || e) }, 'send watchdog: reconnect failed');
-    }
+    await new Promise((r) => setTimeout(r, 500));
+    log.info({ count: sendWatchdogReconnects }, 'send watchdog: socket closed, waiting for the auto-restart');
     reconnectInFlight = null;
   })();
   return reconnectInFlight;
