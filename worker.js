@@ -654,7 +654,7 @@ main().catch((e) => {
 /* A WhatsApp socket can report "connected" and still never resolve a send (zombie).
    Every send is raced against SEND_TIMEOUT_MS; on timeout the socket is torn down and
    rebuilt from the saved auth state, then the send is retried once. */
-const SEND_TIMEOUT_MS = Math.max(1000, parseInt(process.env.SEND_TIMEOUT_MS || '30000', 10) || 30000);
+const SEND_TIMEOUT_MS = Math.max(10000, parseInt(process.env.SEND_TIMEOUT_MS || '30000', 10) || 30000);
 let sendWatchdogReconnects = 0;
 let sendWatchdogLastReason = '';
 let reconnectInFlight = null;
