@@ -685,6 +685,15 @@ function reconnectNow(reason) {
   return reconnectInFlight;
 }
 
+async function waitForConnected(ms) {
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    if (sock && sessionState === 'connected') return true;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
+}
+
 function withSendTimeout(promise, ms) {
   let timer = null;
   return Promise.race([
@@ -752,6 +761,7 @@ async function sendText(to, text) {
     if (e && e.code === 'send_timeout') {
       log.warn({ to: jid, timeoutMs: SEND_TIMEOUT_MS }, 'send watchdog: send did not return, reconnecting');
       await reconnectNow('send timeout after ' + SEND_TIMEOUT_MS + 'ms');
+      await waitForConnected(25000);
       try {
         const out2 = await sendOnce(jid, text);
         log.info({ to: jid, id: out2.id }, 'outbound message sent after reconnect');
